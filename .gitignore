@@ -1,0 +1,27 @@
+# Build output (recreated by build.bat)
+build/
+build-env/
+dist/
+__pycache__/
+*.pyc
+# build.bat regenerates the spec file on every build
+*.spec
+
+# Personal settings saved by older versions (callsign, QTH, contacts)
+MorseStation_phrases.json
+*.unreadable
+*.tmp
+
+# Empty stand-in files Claude Code's sandbox creates in the project folder
+.bashrc
+.bash_profile
+.profile
+.zshrc
+.zprofile
+.gitconfig
+.gitmodules
+.ripgreprc
+.mcp.json
+.vscode/
+.idea/
+.claude/
