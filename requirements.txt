@@ -1,3 +1,5 @@
 numpy
 sounddevice
 pyserial
+cryptography
+psutil

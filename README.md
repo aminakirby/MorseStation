@@ -16,6 +16,8 @@ serial line.
 - **Prosigns**: type `<AR>`, `<SK>`, `<BT>`, `<KN>` and so on to send them run together.
 - **10 phrase buttons** (CQ, report, rig, weather, 73 …), all editable, with fill-in
   fields such as `{MYCALL}`, `{CALL}`, `{RST}`, `{NAME}`, `{QTH}`, `{RIG}` and `{WX}`.
+- **Web access from a phone or tablet** (optional, off by default): live decoded text,
+  sending, phrases and speed, over HTTPS with a username and password.
 - **Light, dark or match-system theme.**
 - **Remembers your settings** (devices, port, speeds, phrases) between sessions.
 
@@ -126,13 +128,58 @@ it's sent). Use **Edit phrases…** to rename, rewrite or reorder the 10 slots.
 
 If a phrase uses a field you left blank, the app tells you instead of sending it.
 
+## Web access (phone or tablet)
+
+Morse Station can serve a page that you open in a phone's browser on the same network,
+or over your own VPN such as WireGuard. It's **off unless you turn it on**.
+
+On the phone you get the decoded text and signal level live, plus Char and Effective
+WPM, Their call, Their name and RST, the 10 phrase buttons, a send box and a big
+**Stop** button.
+
+### Turning it on
+1. Click **Web access…** at the top of the window.
+2. Set a **username** and **password** (at least 8 characters) and click **Save login**.
+3. Choose the **network adapter** to offer it on, such as Wi-Fi, Ethernet or your
+   WireGuard tunnel. The list shows each adapter's IP address and network. Web access
+   listens **only** on that adapter's address. Other choices:
+   - **This computer only (loopback)** for testing in a browser on the same computer
+     at `https://127.0.0.1:8443`
+   - **All adapters**
+4. Choose a **port** (default 8443) and click **Turn on**.
+5. In a browser on your phone, tablet or another computer, open the web address shown
+   (it starts with `https://`), for example
+   `https://192.168.1.20:8443`.
+6. **The first time, the browser warns that the connection isn't private.** That's
+   because the certificate is self-signed (made by Morse Station, not a public
+   authority). The connection is still encrypted. Check that the fingerprint in the
+   browser's certificate details matches the one shown in **Web access…**, then
+   continue.
+
+### Safety
+- **Sending from the phone needs "Allow remote transmit"** to be ticked at the station
+  (in the Transmit section). It's off every time the app starts. **Stop** works from the
+  phone at any time.
+- Logins last **12 hours**. After **5 wrong passwords**, logins pause for 5 minutes.
+  **Disconnect all** at the top of the window logs everyone out.
+- If the chosen adapter is missing or down when web access starts, it stays **off**
+  and tells you why. It never falls back to all adapters on its own. If the adapter's
+  IP address changes (a new DHCP lease, for example), it uses the new one.
+- Everything runs over HTTPS, whatever port you choose; there's no unencrypted mode.
+  The password is stored only as a scrypt hash.
+- **Keep it on your local network or VPN.** Don't forward the port to the internet.
+- Your operating system may ask to allow the app through the firewall. On Linux with
+  `ufw`: `sudo ufw allow 8443/tcp`. Ports below 1024 (such as 443) need administrator
+  rights on Linux, so use 1024 or higher there.
+
 ## Settings
 
 Settings are saved automatically:
 - Windows: `%APPDATA%\MorseStation\settings.json`
 - Linux: `~/.config/MorseStation/settings.json`
 
-Delete that file to start over with the defaults.
+The web access certificate (`web_cert.pem`, `web_key.pem`) is kept in the same folder.
+Delete `settings.json` to start over with the defaults.
 
 ## Build from source (Windows)
 

@@ -6,22 +6,29 @@ the DTR or RTS line of a serial port (e.g. the FT-991A "Standard COM Port").
 
 Runs on Windows and Linux (including Raspberry Pi 4/5).
 
-Requirements:  pip install numpy sounddevice pyserial
+Requirements:  pip install numpy sounddevice pyserial cryptography
                (Linux also needs: sudo apt install python3-tk libportaudio2)
 Run:           python morse_station.py
 """
 
 import bisect
 import ctypes
+import hashlib
+import hmac
+import http.server
 import json
 import math
 import os
 import queue
 import re
+import secrets
+import socket
+import ssl
 import sys
 import threading
 import time
 import tkinter as tk
+from http.cookies import SimpleCookie
 from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
@@ -933,6 +940,901 @@ def set_dark_title_bar(window, dark):
 
 
 # --------------------------------------------------------------------------
+# Web access (HTTPS, login) for phones and other devices
+# --------------------------------------------------------------------------
+
+WEB_DEFAULT_PORT = 8443
+WEB_SESSION_SECONDS = 12 * 3600      # a login lasts 12 hours
+WEB_MAX_FAILS = 5                    # wrong passwords before logins pause
+WEB_LOCK_SECONDS = 5 * 60            # how long logins pause
+WEB_MAX_BODY = 16 * 1024             # largest request body accepted
+WEB_CONTACT_FIELDS = ('CALL', 'NAME', 'RST')  # fields the phone can edit
+
+
+def hash_password(password, salt=None):
+    """scrypt hash of a password: (salt_hex, hash_hex). The password itself is never stored."""
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    h = hashlib.scrypt(password.encode('utf-8'), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return salt.hex(), h.hex()
+
+
+def local_addresses():
+    """This computer's IPv4 addresses on the local network, most likely one first."""
+    ips = []
+    try:  # the address used to reach other networks (no packet is actually sent)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('10.255.255.255', 1))
+        ips.append(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    return [ip for ip in ips if not ip.startswith('127.')]
+
+
+ADAPTER_ALL = '__ALL__'            # special choice: listen on every adapter
+ADAPTER_LOOPBACK = '__LOOPBACK__'  # special choice: this computer only
+
+
+def list_network_adapters():
+    """IPv4 addresses per network adapter, for choosing where web access listens.
+    Each item: {'name', 'ip', 'net', 'up', 'label'}; one item per address."""
+    out = []
+    try:
+        import psutil
+        import ipaddress
+        stats = psutil.net_if_stats()
+        for name, addrs in psutil.net_if_addrs().items():
+            up = bool(stats.get(name) and stats[name].isup)
+            for a in addrs:
+                if a.family != socket.AF_INET or not a.address:
+                    continue
+                try:
+                    net = str(ipaddress.ip_interface(f"{a.address}/{a.netmask}").network)
+                except ValueError:
+                    net = ''
+                out.append({'name': name, 'ip': a.address, 'net': net, 'up': up})
+    except ImportError:  # without psutil: addresses only, no adapter names
+        out = [{'name': '(adapter)', 'ip': ip, 'net': '', 'up': True} for ip in local_addresses()]
+    loop = [a for a in out if a['ip'].startswith('127.')]
+    others = [a for a in out if not a['ip'].startswith('127.')]
+    others.sort(key=lambda a: (not a['up'], a['name'].lower(), a['ip']))
+    for a in others:
+        a['label'] = f"{a['name']}: {a['ip']}" + (f" ({a['net']})" if a['net'] else '') + \
+                     ("" if a['up'] else ", down")
+    # loopback is always offered, for testing on this computer
+    lo = {'name': ADAPTER_LOOPBACK, 'ip': '127.0.0.1', 'net': '127.0.0.0/8', 'up': True,
+          'label': "This computer only (loopback): 127.0.0.1"}
+    if loop and loop[0]['name'] != ADAPTER_LOOPBACK:
+        lo['label'] = f"This computer only ({loop[0]['name']}): 127.0.0.1"
+    alls = {'name': ADAPTER_ALL, 'ip': '0.0.0.0', 'net': '', 'up': True,
+            'label': "All adapters (0.0.0.0)"}
+    return [a for a in others if a['up']] + [lo] + [a for a in others if not a['up']] + [alls]
+
+
+def resolve_web_bind(cfg):
+    """The IP address web access should listen on, from the saved adapter choice.
+    Returns (ip, error). Never falls back to all adapters on its own."""
+    name, ip = cfg.get('iface'), cfg.get('bind_ip')
+    if not name:
+        return None, "Choose a network adapter in Web access… first."
+    if name == ADAPTER_ALL:
+        return '0.0.0.0', None
+    if name == ADAPTER_LOOPBACK:
+        return '127.0.0.1', None
+    mine = [a for a in list_network_adapters() if a['name'] == name]
+    for a in mine:
+        if a['ip'] == ip and a['up']:
+            return ip, None
+    up = [a for a in mine if a['up']]
+    if up:  # the adapter is there but its address changed (e.g. a new DHCP lease)
+        return up[0]['ip'], None
+    return None, (f"The network adapter \"{name}\" isn't available (missing or down), so web "
+                  f"access wasn't turned on. Choose an adapter in Web access….")
+
+
+def web_cert_paths():
+    d = os.path.dirname(settings_path())
+    return os.path.join(d, 'web_cert.pem'), os.path.join(d, 'web_key.pem')
+
+
+def make_web_certificate():
+    """Create the self-signed certificate the web server uses (kept with the settings)."""
+    import datetime
+    import ipaddress
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    cert_path, key_path = web_cert_paths()
+    os.makedirs(os.path.dirname(cert_path), exist_ok=True)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Morse Station')])
+    host = socket.gethostname() or 'localhost'
+    sans = [x509.DNSName(host), x509.DNSName('localhost'),
+            x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]
+    ips = {a['ip'] for a in list_network_adapters() if a['name'] != ADAPTER_ALL} | set(local_addresses())
+    ips.discard('127.0.0.1')
+    sans += [x509.IPAddress(ipaddress.ip_address(ip)) for ip in sorted(ips)]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder()
+            .subject_name(name).issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=825))
+            .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(key, hashes.SHA256()))
+    key_pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption())
+    # the private key is readable only by you
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(key_pem)
+    with open(cert_path, 'wb') as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+
+
+def web_cert_fingerprint():
+    """SHA-256 fingerprint of the certificate, as browsers show it (AB:CD:…), or ''."""
+    cert_path, _ = web_cert_paths()
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        with open(cert_path, 'rb') as f:
+            cert = x509.load_pem_x509_certificate(f.read())
+        return ':'.join(f'{b:02X}' for b in cert.fingerprint(hashes.SHA256()))
+    except Exception:
+        return ''
+
+
+class _WebHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        pass  # bad requests and failed TLS handshakes are simply dropped
+
+
+class WebServer:
+    """HTTPS server for the phone page. Runs in background threads; anything that
+    touches the radio or the window is handed to the app's own thread to carry out."""
+
+    def __init__(self, app):
+        self.app = app
+        self.httpd = None
+        self.thread = None
+        self.port = None
+        self.bind_ip = None
+        self.lock = threading.Lock()
+        self.sessions = {}      # token -> {'expires', 'csrf', 'ip', 'seen'}
+        self.fails = 0
+        self.locked_until = 0.0
+
+    @property
+    def running(self):
+        return self.httpd is not None
+
+    def start(self, port, bind_ip='0.0.0.0'):
+        self.stop()
+        cert_path, key_path = web_cert_paths()
+        if not (os.path.exists(cert_path) and os.path.exists(key_path)):
+            make_web_certificate()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert_path, key_path)
+        httpd = _WebHTTPServer((bind_ip, port), _WebHandler)
+        # handshake later, in each connection's own thread, so one slow client can't stall others
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True,
+                                       do_handshake_on_connect=False)
+        httpd.ms = self
+        self.httpd, self.port, self.bind_ip = httpd, port, bind_ip
+        self.thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        httpd, self.httpd = self.httpd, None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        self.disconnect_all()
+
+    # ---- login and sessions --------------------------------------------
+    def check_login(self, username, password):
+        """Returns (ok, error message)."""
+        cfg = self.app.web_cfg
+        if not cfg.get('user') or not cfg.get('hash'):
+            return False, "No login is set up at the station."
+        with self.lock:
+            wait = self.locked_until - time.time()
+        if wait > 0:
+            return False, f"Too many wrong passwords. Try again in {int(wait // 60) + 1} min."
+        # always hash, so a wrong username takes as long as a wrong password
+        _, h = hash_password(password, bytes.fromhex(cfg['salt']))
+        ok = hmac.compare_digest(username.encode('utf-8'), cfg['user'].encode('utf-8'))
+        ok = hmac.compare_digest(h, cfg['hash']) and ok
+        with self.lock:
+            if ok:
+                self.fails = 0
+                return True, ''
+            self.fails += 1
+            if self.fails >= WEB_MAX_FAILS:
+                self.fails = 0
+                self.locked_until = time.time() + WEB_LOCK_SECONDS
+                return False, "Too many wrong passwords. Logins are paused for 5 minutes."
+        return False, "Wrong username or password."
+
+    def new_session(self, ip):
+        token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        now = time.time()
+        with self.lock:
+            self._prune(now)
+            self.sessions[token] = {'expires': now + WEB_SESSION_SECONDS, 'csrf': csrf,
+                                    'ip': ip, 'seen': now}
+        return token, csrf
+
+    def get_session(self, token):
+        now = time.time()
+        with self.lock:
+            s = self.sessions.get(token or '')
+            if s is None or s['expires'] < now:
+                self.sessions.pop(token or '', None)
+                return None
+            s['seen'] = now
+            return dict(s)
+
+    def end_session(self, token):
+        with self.lock:
+            self.sessions.pop(token or '', None)
+
+    def disconnect_all(self):
+        with self.lock:
+            self.sessions.clear()
+
+    def device_count(self):
+        """Devices active in the last 15 seconds."""
+        now = time.time()
+        with self.lock:
+            return len({s['ip'] for s in self.sessions.values()
+                        if s['expires'] > now and now - s['seen'] < 15})
+
+    def _prune(self, now):
+        for t in [t for t, s in self.sessions.items() if s['expires'] < now]:
+            del self.sessions[t]
+
+    # ---- handing actions to the app ------------------------------------
+    def call(self, cmd, **kw):
+        """Run a command on the app's own thread and wait for its answer."""
+        reply = queue.Queue()
+        self.app.web_cmds.put((cmd, kw, reply))
+        try:
+            return reply.get(timeout=5)
+        except queue.Empty:
+            return {'error': "The station didn't respond. Is a dialog box open on it?"}
+
+
+class _WebHandler(http.server.BaseHTTPRequestHandler):
+    server_version = 'MorseStation'
+    sys_version = ''
+    protocol_version = 'HTTP/1.1'
+    timeout = 30
+
+    def log_message(self, *args):
+        pass  # no console in the built app
+
+    def handle(self):
+        try:
+            super().handle()
+        except (OSError, ssl.SSLError):
+            pass  # dropped connections, plain-HTTP requests to the HTTPS port, etc.
+
+    # ---- helpers -------------------------------------------------------
+    @property
+    def ms(self):
+        return self.server.ms
+
+    def _send(self, code, body, ctype, extra=None):
+        data = body if isinstance(body, bytes) else body.encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header('Strict-Transport-Security', 'max-age=31536000')
+        for k, v in (extra or []):
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def _json(self, code, obj, extra=None):
+        self._send(code, json.dumps(obj), 'application/json; charset=utf-8', extra)
+
+    def _token(self):
+        c = SimpleCookie()
+        try:
+            c.load(self.headers.get('Cookie', ''))
+        except Exception:
+            return None
+        m = c.get('ms_session')
+        return m.value if m else None
+
+    def _cookie(self, token, max_age):
+        return ('Set-Cookie', f'ms_session={token}; Path=/; Max-Age={max_age}; '
+                              'Secure; HttpOnly; SameSite=Strict')
+
+    def _body(self):
+        """The JSON body of a POST, or None if it isn't acceptable."""
+        if self.headers.get('Content-Type', '').split(';')[0].strip() != 'application/json':
+            return None
+        try:
+            n = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            return None
+        if n < 0 or n > WEB_MAX_BODY:
+            return None
+        try:
+            obj = json.loads(self.rfile.read(n) or b'{}')
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def _same_origin(self):
+        origin = self.headers.get('Origin')
+        return origin is None or origin == f"https://{self.headers.get('Host', '')}"
+
+    # ---- routes --------------------------------------------------------
+    def do_GET(self):
+        path, _, query = self.path.partition('?')
+        if path == '/':
+            return self._send(200, WEB_PAGE_HTML, 'text/html; charset=utf-8')
+        if path == '/app.js':
+            return self._send(200, WEB_PAGE_JS, 'text/javascript; charset=utf-8')
+        if path == '/app.css':
+            return self._send(200, WEB_PAGE_CSS, 'text/css; charset=utf-8')
+        if path == '/api/state':
+            s = self.ms.get_session(self._token())
+            if s is None:
+                return self._json(401, {'error': 'Please log in.'})
+            try:
+                since = int(dict(p.partition('=')[::2] for p in query.split('&')).get('since', -1))
+            except ValueError:
+                since = -1
+            state = self.ms.app.web_state(since)
+            state['csrf'] = s['csrf']
+            return self._json(200, state)
+        return self._json(404, {'error': 'Not found.'})
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        path = self.path.partition('?')[0]
+        if not self._same_origin():
+            return self._json(403, {'error': 'Request from another site refused.'})
+        body = self._body()
+        if body is None:
+            return self._json(400, {'error': 'Bad request.'})
+        ip = self.client_address[0]
+
+        if path == '/api/login':
+            ok, err = self.ms.check_login(str(body.get('username', ''))[:64],
+                                          str(body.get('password', ''))[:256])
+            if not ok:
+                return self._json(403, {'error': err})
+            token, csrf = self.ms.new_session(ip)
+            self.ms.app.web_cmds.put(('notice', {'text': f"Web login from {ip}"}, None))
+            return self._json(200, {'csrf': csrf}, [self._cookie(token, WEB_SESSION_SECONDS)])
+
+        token = self._token()
+        s = self.ms.get_session(token)
+        if s is None:
+            return self._json(401, {'error': 'Please log in.'})
+        if not hmac.compare_digest(self.headers.get('X-CSRF-Token', ''), s['csrf']):
+            return self._json(403, {'error': 'Session check failed. Reload the page.'})
+
+        if path == '/api/logout':
+            self.ms.end_session(token)
+            return self._json(200, {'ok': True}, [self._cookie('', 0)])
+        if path == '/api/stop':
+            return self._json(200, self.ms.call('stop'))
+        if path == '/api/send':
+            text = str(body.get('text', ''))
+            if len(text) > 2000:
+                return self._json(400, {'error': 'That text is too long (2000 characters max).'})
+            return self._reply(self.ms.call('send', text=text, ip=ip))
+        if path == '/api/phrase':
+            try:
+                index = int(body.get('index'))
+            except (TypeError, ValueError):
+                return self._json(400, {'error': 'Bad request.'})
+            return self._reply(self.ms.call('phrase', index=index))
+        if path == '/api/fields':
+            fields = {k: str(body[k])[:40] for k in WEB_CONTACT_FIELDS if k in body}
+            return self._reply(self.ms.call('fields', fields=fields))
+        if path == '/api/sendnow':
+            return self._reply(self.ms.call('sendnow', on=bool(body.get('on'))))
+        if path == '/api/wpm':
+            try:
+                char, eff = float(body.get('char')), float(body.get('eff'))
+            except (TypeError, ValueError):
+                return self._json(400, {'error': 'Speeds must be numbers.'})
+            return self._reply(self.ms.call('wpm', char=char, eff=eff))
+        return self._json(404, {'error': 'Not found.'})
+
+    def _reply(self, result):
+        return self._json(409 if 'error' in result else 200, result)
+
+
+WEB_PAGE_HTML = r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Morse Station</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="login" class="card narrow hidden">
+  <h1>Morse Station</h1>
+  <form id="loginForm">
+    <label>Username <input id="lu" autocomplete="username" autocapitalize="none" required></label>
+    <label>Password <input id="lp" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="primary">Log in</button>
+    <p id="loginMsg" class="msg"></p>
+  </form>
+</div>
+
+<div id="main" class="hidden">
+  <header>
+    <h1>Morse Station</h1>
+    <span id="conn" class="dot" title="Connection"></span>
+    <button id="logout" class="small">Log out</button>
+  </header>
+
+  <section class="card">
+    <h2>Receive</h2>
+    <div class="meter"><div id="bar"></div></div>
+    <p id="rxStat" class="muted"></p>
+    <pre id="rx"></pre>
+    <button id="rxClear" class="small">Clear</button>
+  </section>
+
+  <section class="card">
+    <h2>Transmit</h2>
+    <p id="txWarn" class="warn hidden">Remote transmit is off at the station.</p>
+    <div class="row">
+      <label>Char WPM <input id="cwpm" type="number" min="5" max="60" step="1" inputmode="numeric"></label>
+      <label>Effective WPM <input id="ewpm" type="number" min="3" max="60" step="1" inputmode="numeric"></label>
+    </div>
+    <div class="row">
+      <label>Their call <input id="fCALL" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
+      <label>Their name <input id="fNAME" autocomplete="off" spellcheck="false"></label>
+      <label class="short">RST <input id="fRST" inputmode="numeric" autocomplete="off"></label>
+    </div>
+    <div id="phrases" class="phrases"></div>
+    <label class="check"><input type="checkbox" id="sendNow"> Send immediately on tap (otherwise just put it in the text below)</label>
+    <textarea id="tx" rows="3" autocapitalize="characters" autocomplete="off" spellcheck="false"
+              placeholder="Type text, or tap a phrase"></textarea>
+    <p id="sending" class="sending hidden"></p>
+    <div class="row buttons">
+      <button id="send" class="primary">Send</button>
+      <button id="stop" class="danger">&#9632; Stop</button>
+    </div>
+    <p id="txStat" class="muted"></p>
+  </section>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
+'''
+
+WEB_PAGE_CSS = r'''
+:root { --bg:#f4f5f7; --card:#fff; --fg:#1d1f23; --muted:#5f6670; --border:#d5d8dd;
+        --field:#fff; --accent:#2b6cb0; --danger:#c53030; --hl:#ffd54f; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#17181b; --card:#202124; --fg:#e8e8e8; --muted:#9aa0a6; --border:#45484e;
+          --field:#2b2c30; --accent:#4a8fdb; --danger:#e05252; }
+}
+* { box-sizing: border-box; }
+body { margin:0; padding:12px; background:var(--bg); color:var(--fg);
+       font:16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+h1 { font-size:1.3rem; margin:0; }
+h2 { font-size:1.05rem; margin:0 0 8px; }
+header { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+header h1 { flex:1; }
+.card { background:var(--card); border:1px solid var(--border); border-radius:10px;
+        padding:12px; margin:0 auto 12px; max-width:900px; }
+.narrow { max-width:360px; margin-top:15vh; }
+.hidden { display:none !important; }
+label { display:flex; flex-direction:column; font-size:.85rem; color:var(--muted); gap:3px; flex:1; min-width:0; }
+label.short { flex:0 0 70px; }
+label.check { flex-direction:row; align-items:center; gap:8px; font-size:.9rem; margin:0 0 10px; }
+label.check input { width:auto; transform:scale(1.3); margin:0 4px; }
+input, textarea { font:inherit; color:var(--fg); background:var(--field); border:1px solid var(--border);
+                  border-radius:6px; padding:8px; width:100%; }
+textarea, pre { font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace; }
+button { font:inherit; padding:10px 14px; border-radius:8px; border:1px solid var(--border);
+         background:var(--field); color:var(--fg); cursor:pointer; }
+button:disabled { opacity:.45; cursor:default; }
+button.small { padding:5px 10px; font-size:.85rem; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.danger { background:var(--danger); border-color:var(--danger); color:#fff; font-weight:600; }
+#loginForm { display:flex; flex-direction:column; gap:10px; margin-top:12px; }
+.row { display:flex; gap:8px; margin-bottom:8px; }
+.buttons button { flex:1; padding:14px; font-size:1.05rem; }
+.phrases { display:grid; grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:6px; margin:4px 0 10px; }
+.phrases button { padding:9px 6px; font-size:.9rem; }
+pre#rx { background:var(--field); border:1px solid var(--border); border-radius:6px; padding:8px;
+         height:30vh; min-height:120px; overflow-y:auto; white-space:pre-wrap; word-break:break-word; margin:6px 0; }
+.meter { height:10px; background:#333; border-radius:5px; overflow:hidden; }
+#bar { height:100%; width:0; background:#777; transition:width .15s; }
+#bar.key { background:#4c4; }
+.muted { color:var(--muted); font-size:.85rem; margin:6px 0; }
+.warn { background:#fff3cd; color:#664d03; border-radius:6px; padding:8px; margin:0 0 8px; }
+.msg { color:var(--danger); min-height:1.2em; margin:0; }
+.sending { font-family: ui-monospace, Consolas, "DejaVu Sans Mono", monospace; margin:6px 0; word-break:break-word; }
+.sending mark { background:var(--hl); color:#000; }
+.dot { width:12px; height:12px; border-radius:50%; background:#888; }
+.dot.ok { background:#3c3; } .dot.bad { background:#d33; }
+'''
+
+WEB_PAGE_JS = r'''
+'use strict';
+const $ = id => document.getElementById(id);
+let csrf = '', since = -1, timer = null, phraseKey = '', live = false;
+
+async function api(path, body) {
+  const opt = body === undefined ? { credentials: 'same-origin' } : {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(body) };
+  const r = await fetch(path, opt);
+  if (r.status === 401) { showLogin(); throw new Error('login'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ('Error ' + r.status));
+  return j;
+}
+
+function showLogin(msg) {
+  live = false; clearTimeout(timer); timer = null;
+  $('main').classList.add('hidden'); $('login').classList.remove('hidden');
+  $('loginMsg').textContent = msg || '';
+}
+
+$('loginForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('loginMsg').textContent = '';
+  try {
+    const r = await fetch('/api/login', { method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: $('lu').value, password: $('lp').value }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { $('loginMsg').textContent = j.error || 'Login failed.'; return; }
+    $('lp').value = ''; csrf = j.csrf; since = -1; $('rx').textContent = '';
+    start();
+  } catch (err) { $('loginMsg').textContent = 'Could not reach the station.'; }
+});
+
+function start() { live = true; clearTimeout(timer); poll(); }
+
+async function poll() {
+  if (!live && timer !== null) return;
+  try {
+    const s = await api('/api/state?since=' + since);
+    if (!live) { live = true; }
+    $('login').classList.add('hidden'); $('main').classList.remove('hidden');
+    render(s);
+    $('conn').className = 'dot ok';
+  } catch (e) {
+    if (e.message === 'login') return;
+    $('conn').className = 'dot bad';
+  }
+  timer = setTimeout(poll, document.hidden ? 2000 : 500);
+}
+
+function setIfIdle(el, v) { if (document.activeElement !== el && el.value !== String(v)) el.value = v; }
+
+function render(s) {
+  csrf = s.csrf;
+  // receive
+  const rx = $('rx');
+  const atBottom = rx.scrollTop + rx.clientHeight >= rx.scrollHeight - 20;
+  if (s.reset) rx.textContent = s.rx; else if (s.rx) rx.textContent += s.rx;
+  if (rx.textContent.length > 8000) rx.textContent = rx.textContent.slice(-6000);
+  if (atBottom) rx.scrollTop = rx.scrollHeight;
+  since = s.seq;
+  $('bar').style.width = (Math.max(0, Math.min(40, s.snr)) / 40 * 100) + '%';
+  $('bar').className = s.key ? 'key' : '';
+  $('rxStat').textContent = s.listening
+    ? `${s.wpm.toFixed(1)} WPM @ ${s.pitch} Hz   SNR ${s.snr.toFixed(1)} dB`
+    : 'Not listening (start listening at the station).';
+  // transmit
+  $('txWarn').classList.toggle('hidden', s.remote_tx);
+  $('send').disabled = !s.remote_tx || s.tx.playing;
+  setIfIdle($('cwpm'), s.char_wpm); setIfIdle($('ewpm'), s.eff_wpm);
+  if (document.activeElement !== $('sendNow')) $('sendNow').checked = !!s.send_now;
+  for (const k of ['CALL', 'NAME', 'RST']) setIfIdle($('f' + k), s.fields[k] || '');
+  const key = JSON.stringify(s.phrases);
+  if (key !== phraseKey) { phraseKey = key; buildPhrases(s.phrases); }
+  const sending = $('sending');
+  if (s.tx.playing && s.tx.text) {
+    sending.replaceChildren();
+    const t = s.tx.text, m = s.tx.mark;
+    if (m) {
+      sending.append(t.slice(0, m[0]));
+      const mk = document.createElement('mark'); mk.textContent = t.slice(m[0], m[1]); sending.append(mk);
+      sending.append(t.slice(m[1]));
+    } else sending.append(t);
+    sending.classList.remove('hidden');
+  } else sending.classList.add('hidden');
+  $('txStat').textContent = s.tx.status || '';
+}
+
+function buildPhrases(list) {
+  const box = $('phrases'); box.replaceChildren();
+  list.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.textContent = p.name || '—'; b.disabled = p.empty;
+    b.addEventListener('click', async () => {
+      let r;
+      try { r = await api('/api/phrase', { index: i }); $('tx').value = r.text; $('txStat').textContent = ''; }
+      catch (e) { if (e.message !== 'login') $('txStat').textContent = e.message; return; }
+      // like the station: fill the box first so it's visible, then send it
+      if ($('sendNow').checked) act('/api/send', { text: r.text }, 'Sending…');
+    });
+    box.append(b);
+  });
+}
+
+async function act(path, body, msg) {
+  try { await api(path, body); if (msg) $('txStat').textContent = msg; }
+  catch (e) { if (e.message !== 'login') $('txStat').textContent = e.message; }
+}
+
+$('send').addEventListener('click', () => {
+  const text = $('tx').value.trim();
+  if (text) act('/api/send', { text: text }, 'Sending…');
+});
+$('stop').addEventListener('click', () => act('/api/stop', {}, 'Stopped.'));
+$('rxClear').addEventListener('click', () => { $('rx').textContent = ''; });
+$('logout').addEventListener('click', async () => {
+  try { await api('/api/logout', {}); } catch (e) {}
+  showLogin('Logged out.');
+});
+for (const id of ['cwpm', 'ewpm'])
+  $(id).addEventListener('change', () =>
+    act('/api/wpm', { char: Number($('cwpm').value), eff: Number($('ewpm').value) }));
+for (const k of ['CALL', 'NAME', 'RST'])
+  $('f' + k).addEventListener('change', () => act('/api/fields', { [k]: $('f' + k).value }));
+$('sendNow').addEventListener('change', () => act('/api/sendnow', { on: $('sendNow').checked }));
+
+poll();
+'''
+
+
+class WebDialog(tk.Toplevel):
+    """Set up web access: login, port, on/off, and what to open on the phone."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Web access")
+        self.resizable(True, False)
+        self.transient(app)
+        cfg = app.web_cfg
+        pad = dict(padx=8, pady=4)
+
+        login = ttk.LabelFrame(self, text="Login")
+        login.pack(fill='x', **pad)
+        self.login_note = ttk.Label(login, style='Hint.TLabel')
+        self.login_note.grid(row=0, column=0, columnspan=2, sticky='w', padx=8, pady=(4, 2))
+        self.user_var = tk.StringVar(value=cfg.get('user', ''))
+        self.pw1, self.pw2 = tk.StringVar(), tk.StringVar()
+        for r, (label, var, show) in enumerate([("Username", self.user_var, ''),
+                                                ("New password", self.pw1, '•'),
+                                                ("Confirm password", self.pw2, '•')], start=1):
+            ttk.Label(login, text=label).grid(row=r, column=0, sticky='e', padx=(8, 4), pady=2)
+            ttk.Entry(login, textvariable=var, show=show, width=28).grid(row=r, column=1, sticky='we',
+                                                                         padx=(0, 8), pady=2)
+        ttk.Button(login, text="Save login", command=self._save_login).grid(
+            row=4, column=1, sticky='w', pady=(2, 6))
+        login.columnconfigure(1, weight=1)
+
+        srv = ttk.LabelFrame(self, text="Server")
+        srv.pack(fill='x', **pad)
+        ttk.Label(srv, text="Port").grid(row=0, column=0, sticky='e', padx=(8, 4), pady=4)
+        self.port_var = tk.IntVar(value=int(cfg.get('port', WEB_DEFAULT_PORT)))
+        ttk.Spinbox(srv, from_=1, to=65535, textvariable=self.port_var, width=7).grid(
+            row=0, column=1, sticky='w')
+        self.auto_var = tk.BooleanVar(value=bool(cfg.get('autostart', False)))
+        ttk.Checkbutton(srv, text="Start web access when the app opens", variable=self.auto_var,
+                        command=self._save_auto).grid(row=1, column=0, columnspan=3, sticky='w',
+                                                      padx=8, pady=2)
+        self.toggle_btn = ttk.Button(srv, command=self._toggle)
+        self.toggle_btn.grid(row=0, column=2, padx=8, sticky='w')
+        ttk.Label(srv, text="Network adapter").grid(row=2, column=0, sticky='e', padx=(8, 4), pady=4)
+        self.adapter_combo = ttk.Combobox(srv, state='readonly', width=52)
+        self.adapter_combo.grid(row=2, column=1, columnspan=2, sticky='we', pady=4)
+        self.adapter_combo.bind('<<ComboboxSelected>>', lambda e: self._adapter_chosen())
+        ttk.Button(srv, text="Refresh", command=self._load_adapters).grid(row=2, column=3, padx=8)
+        ttk.Label(srv, text="Web access is offered only on this adapter's address.",
+                  style='Hint.TLabel').grid(row=3, column=1, columnspan=3, sticky='w')
+        self.status = ttk.Label(srv, text='')
+        self.status.grid(row=4, column=0, columnspan=4, sticky='w', padx=8, pady=(2, 6))
+        srv.columnconfigure(1, weight=1)
+        self.adapters = []
+        self._load_adapters(refresh=False)  # the address display below doesn't exist yet
+
+        conn = ttk.LabelFrame(self, text="Web address")
+        conn.pack(fill='x', **pad)
+        self.addr_box = ttk.Frame(conn)
+        self.addr_box.pack(fill='x', padx=8, pady=(4, 2))
+        ttk.Label(conn, text="Certificate fingerprint (SHA-256). The browser shows "
+                             "the same in the certificate details:",
+                  style='Hint.TLabel', wraplength=460, justify='left').pack(anchor='w', padx=8)
+        self.fp_var = tk.StringVar()
+        ttk.Entry(conn, textvariable=self.fp_var, state='readonly', width=60,
+                  font=(MONO_FONT, 8)).pack(fill='x', padx=8, pady=2)
+        ttk.Button(conn, text="New certificate", command=self._new_cert).pack(anchor='w', padx=8,
+                                                                              pady=(2, 6))
+        ttk.Label(self, text="The first time, the browser warns that the connection isn't private: "
+                             "the certificate is self-signed. Check the fingerprint, then continue.",
+                  style='Hint.TLabel', wraplength=480, justify='left').pack(anchor='w', padx=10)
+        ttk.Button(self, text="Close", command=self.destroy).pack(anchor='e', padx=8, pady=8)
+
+        self.refresh()
+        app.theme_widget_tree(self)
+
+    def refresh(self):
+        cfg, web = self.app.web_cfg, self.app.web
+        self.login_note.config(text=f"Login set for \"{cfg['user']}\". Enter a new password to change it."
+                               if cfg.get('hash') else "No login yet. Set a username and password "
+                                                       "(at least 8 characters) to turn web access on.")
+        self.toggle_btn.config(text="Turn off" if web.running else "Turn on")
+        if web.running:
+            self.status.config(text=f"ON at {web.bind_ip}, port {web.port}  ·  "
+                                    f"{web.device_count()} device(s) active")
+        else:
+            self.status.config(text="OFF")
+        self._addr_vars = []  # kept here: Tk clears an entry whose variable is thrown away
+        for w in self.addr_box.winfo_children():
+            w.destroy()
+        port = web.port if web.running else self._port()
+        bind = web.bind_ip if web.running else resolve_web_bind(cfg)[0]
+        if bind == '0.0.0.0':
+            ips = local_addresses() or ['<this computer\'s IP address>']
+        elif bind:
+            ips = [bind]
+        else:
+            ips = ['<choose a network adapter above>']
+        for ip in ips:
+            v = tk.StringVar(value=f"https://{ip}:{port}" if port != 443 else f"https://{ip}")
+            self._addr_vars.append(v)
+            ttk.Entry(self.addr_box, textvariable=v, state='readonly', width=40).pack(anchor='w', pady=1)
+        self.fp_var.set(web_cert_fingerprint() or "(created when web access is first turned on)")
+        self.app.theme_widget_tree(self.addr_box)
+
+    def _load_adapters(self, refresh=True):
+        """Fill the adapter list and select the saved choice."""
+        cfg = self.app.web_cfg
+        self.adapters = list_network_adapters()
+        self.adapter_combo['values'] = [a['label'] for a in self.adapters]
+        pick = None
+        for i, a in enumerate(self.adapters):  # same adapter and address, else same adapter
+            if a['name'] == cfg.get('iface') and (a['ip'] == cfg.get('bind_ip') or pick is None):
+                pick = i
+        if pick is None and cfg.get('iface') and cfg['iface'] not in (ADAPTER_ALL, ADAPTER_LOOPBACK):
+            # the saved adapter isn't here now: show it, so it isn't silently replaced
+            self.adapters.insert(0, {'name': cfg['iface'], 'ip': cfg.get('bind_ip', ''), 'net': '',
+                                     'up': False, 'label': f"{cfg['iface']}: {cfg.get('bind_ip', '')}, "
+                                                           f"not available"})
+            self.adapter_combo['values'] = [a['label'] for a in self.adapters]
+            pick = 0
+        if pick is None:
+            self.adapter_combo.set('')
+        else:
+            self.adapter_combo.current(pick)
+        if refresh:
+            self.refresh()
+
+    def _adapter_chosen(self):
+        i = self.adapter_combo.current()
+        if not 0 <= i < len(self.adapters):
+            return
+        a = self.adapters[i]
+        self.app.web_cfg['iface'], self.app.web_cfg['bind_ip'] = a['name'], a['ip']
+        self.app._save_settings()
+        if self.app.web.running:  # move to the new adapter now
+            self.app.web_stop()
+            err = self.app.web_start()
+            if err:
+                messagebox.showerror("Web access", err, parent=self)
+        self.refresh()
+
+    def _port(self):
+        try:
+            p = int(self.port_var.get())
+        except (tk.TclError, ValueError):
+            return WEB_DEFAULT_PORT
+        return p if 1 <= p <= 65535 else WEB_DEFAULT_PORT
+
+    def _save_login(self):
+        user = self.user_var.get().strip()
+        p1, p2 = self.pw1.get(), self.pw2.get()
+        if not user or len(user) > 32 or any(c.isspace() for c in user):
+            messagebox.showwarning("Login", "Username: 1 to 32 characters, no spaces.", parent=self)
+            return
+        if not p1 and self.app.web_cfg.get('hash') and user != self.app.web_cfg.get('user'):
+            messagebox.showwarning("Login", "Enter the password again to change the username.",
+                                   parent=self)
+            return
+        if not p1 and self.app.web_cfg.get('hash'):
+            return  # nothing changed
+        if len(p1) < 8:
+            messagebox.showwarning("Login", "The password needs at least 8 characters.", parent=self)
+            return
+        if p1 != p2:
+            messagebox.showwarning("Login", "The two passwords don't match.", parent=self)
+            return
+        salt, h = hash_password(p1)
+        self.app.web_cfg.update({'user': user, 'salt': salt, 'hash': h})
+        self.pw1.set('')
+        self.pw2.set('')
+        self.app.web.disconnect_all()  # anyone logged in with the old login is logged out
+        self.app._save_settings()
+        self.refresh()
+        messagebox.showinfo("Login", "Login saved. Anyone already connected has been logged out.",
+                            parent=self)
+
+    def _save_auto(self):
+        self.app.web_cfg['autostart'] = bool(self.auto_var.get())
+        self.app._save_settings()
+
+    def _toggle(self):
+        if self.app.web.running:
+            self.app.web_stop()
+        else:
+            port = self._port()
+            self.app.web_cfg['port'] = port
+            self.app._save_settings()
+            err = self.app.web_start()
+            if err:
+                messagebox.showerror("Web access", err, parent=self)
+        self.refresh()
+
+    def _new_cert(self):
+        if not messagebox.askyesno("New certificate",
+                                   "Create a new certificate? Phones will show the warning again "
+                                   "and need to accept the new one.", parent=self):
+            return
+        try:
+            make_web_certificate()
+        except Exception as e:
+            messagebox.showerror("New certificate", str(e), parent=self)
+            return
+        if self.app.web.running:  # restart so the new certificate is used
+            self.app.web_stop()
+            err = self.app.web_start()
+            if err:
+                messagebox.showerror("Web access", err, parent=self)
+        self.refresh()
+
+
+# --------------------------------------------------------------------------
 # GUI
 # --------------------------------------------------------------------------
 
@@ -957,7 +1859,19 @@ class App(tk.Tk):
         self.in_devs, self.out_devs, self.ports = [], [], []
         self.tx_highlight = True
         self.editor = None
+        # web access: commands from web threads, and what the phone page shows
+        self.web = WebServer(self)
+        self.web_cmds = queue.Queue()
+        self.web_lock = threading.Lock()
+        self.web_snapshot = {}
+        self.web_rx_buf, self.web_rx_total = '', 0
+        self.web_dialog = None
+        self._web_origin = None   # set while carrying out a send from the web
+        self._web_error = None
+        self._web_tick = 0
         self._load_settings()
+        # remote transmit is always off when the app starts
+        self.allow_remote_tx = tk.BooleanVar(value=False)
         self._init_theme()
 
         self._build_ui()
@@ -968,6 +1882,9 @@ class App(tk.Tk):
         self._tx_method_changed()
         self._apply_rx()
         self._watch_settings()
+        self._web_refresh_status()
+        if self.web_cfg.get('autostart') and self.web_cfg.get('hash'):
+            self.after(300, self._web_autostart)
         self.after(40, self._poll)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -998,6 +1915,11 @@ class App(tk.Tk):
         self.theme_combo.bind('<<ComboboxSelected>>', lambda e: (self._apply_theme(),
                                                                 self._schedule_save()))
         ttk.Label(top, text="Theme").pack(side='right', padx=(0, 4))
+        ttk.Button(top, text="Web access…", command=self._open_web_dialog).pack(side='left')
+        self.web_disc_btn = ttk.Button(top, text="Disconnect all", command=self._web_disconnect_all)
+        self.web_disc_btn.pack(side='left', padx=(6, 0))
+        self.web_status = ttk.Label(top, text="Web: OFF")
+        self.web_status.pack(side='left', padx=8)
 
         # Devices
         dev = ttk.LabelFrame(self, text="Audio devices")
@@ -1118,6 +2040,9 @@ class App(tk.Tk):
         self.play_btn.pack(side='left', padx=6)
         ttk.Button(tbtn, text="■ Stop", command=self._stop_play).pack(side='left')
         ttk.Button(tbtn, text="Clear", command=self._clear_tx).pack(side='right', padx=8)
+        self.remote_tx_chk = ttk.Checkbutton(tbtn, text="Allow remote transmit",
+                                             variable=self.allow_remote_tx)
+        self.remote_tx_chk.pack(side='right', padx=4)
         self.tx_stat = ttk.Label(tbtn, text="Ctrl+Enter to play.  Prosigns: <AR> <SK> <BT>")
         self.tx_stat.pack(side='left', padx=10)
 
@@ -1211,6 +2136,7 @@ class App(tk.Tk):
         self.saved = {}
         self.pref = {'input': '', 'output': '', 'port': ''}
         self._save_job = None
+        self.web_cfg = {'port': WEB_DEFAULT_PORT, 'autostart': False}
         path = settings_path()
         if not os.path.exists(path):
             path = legacy_settings_path()  # phrases saved by the previous version
@@ -1225,6 +2151,14 @@ class App(tk.Tk):
             self.saved_fields.update({k: str(v) for k, v in data.get('fields', {}).items()
                                       if k in FIELD_LABELS})
             self.send_now.set(bool(data.get('send_now', False)))
+            w = data.get('web', {})
+            if isinstance(w, dict):
+                for k in ('user', 'salt', 'hash', 'iface', 'bind_ip'):
+                    if isinstance(w.get(k), str):
+                        self.web_cfg[k] = w[k]
+                if isinstance(w.get('port'), int) and 1 <= w['port'] <= 65535:
+                    self.web_cfg['port'] = w['port']
+                self.web_cfg['autostart'] = bool(w.get('autostart', False))
             self.saved = data
             dev, key = data.get('devices', {}), data.get('keying', {})
             self.pref = {'input': str(dev.get('input', '')), 'output': str(dev.get('output', '')),
@@ -1301,6 +2235,7 @@ class App(tk.Tk):
                 'fields': self.field_values(),
                 'send_now': bool(self.send_now.get()),
                 'theme': self.theme_combo.get(),
+                'web': self.web_cfg,
                 'values': values,
                 # the devices and port you chose, kept even while the radio is off
                 'devices': {'input': self.pref['input'], 'output': self.pref['output']},
@@ -1604,7 +2539,7 @@ class App(tk.Tk):
     def _send_audio(self, text, wpm, eff):
         dev = self._device(self.out_combo, self.out_devs)
         if dev is None:
-            messagebox.showwarning("No output", "Select an output device first.")
+            self._alert(messagebox.showwarning, "No output", "Select an output device first.")
             return False
         try:
             last_err = None
@@ -1625,7 +2560,7 @@ class App(tk.Tk):
             else:
                 raise last_err
         except Exception as e:
-            messagebox.showerror("Could not play", str(e))
+            self._alert(messagebox.showerror, "Could not play", str(e))
             return False
         self.tx_active = self.player
         self.tx_stat.config(text=f"Playing… ({len(audio) / fs:.1f} s)")
@@ -1633,12 +2568,12 @@ class App(tk.Tk):
 
     def _send_keyed(self, text, wpm, eff):
         if serial is None:
-            messagebox.showerror("pyserial missing",
-                                 "Keying a radio needs pyserial:\n    pip install pyserial")
+            self._alert(messagebox.showerror, "pyserial missing",
+                        "Keying a radio needs pyserial:\n    pip install pyserial")
             return False
         k = self.port_combo.current()
         if not 0 <= k < len(self.ports):
-            messagebox.showwarning("No port", "Select the radio's serial port first.")
+            self._alert(messagebox.showwarning, "No port", "Select the radio's serial port first.")
             return False
         port, line = self.ports[k][0], self.tx_line.get()
         segs = key_segments(text, wpm, eff)
@@ -1655,7 +2590,7 @@ class App(tk.Tk):
                 msg += ("\n\nOn Linux your user needs to be in the \"dialout\" group:\n"
                         "    sudo usermod -aG dialout $USER\n"
                         "then log out and back in (or reboot).")
-            messagebox.showerror("Could not open port", msg)
+            self._alert(messagebox.showerror, "Could not open port", msg)
             return False
         self.tx_active = self.keyer
         note = "  (above ~30 WPM timing may be uneven)" if wpm > 30 else ""
@@ -1685,6 +2620,157 @@ class App(tk.Tk):
         else:
             self.tx_stat.config(text="Done.")
 
+    # ---- web access ----------------------------------------------------
+    def _alert(self, box, title, msg):
+        """Show an error, or, during a web request, hand it back to the phone instead."""
+        if self._web_origin is not None:
+            self._web_error = msg
+        else:
+            box(title, msg)
+
+    def _open_web_dialog(self):
+        if self.web_dialog is not None and self.web_dialog.winfo_exists():
+            self.web_dialog.refresh()
+            self.web_dialog.lift()
+            return
+        self.web_dialog = WebDialog(self)
+
+    def web_start(self):
+        """Turn web access on. Returns an error message, or None."""
+        if not self.web_cfg.get('hash'):
+            return "Set a username and password first."
+        port = int(self.web_cfg.get('port', WEB_DEFAULT_PORT))
+        bind_ip, err = resolve_web_bind(self.web_cfg)
+        if err:
+            return err
+        try:
+            self.web.start(port, bind_ip)
+        except ImportError:
+            return ("Web access needs the 'cryptography' package:\n"
+                    "    pip install cryptography")
+        except OSError as e:
+            if not IS_WINDOWS and port < 1024:
+                return f"Port {port} needs administrator rights on Linux. Use 1024 or higher (e.g. 8443)."
+            return (f"Couldn't start on {bind_ip}, port {port}: {e}\n"
+                    f"Is another program using that port, or has the adapter's address changed?")
+        except Exception as e:
+            return f"Couldn't start web access: {e}"
+        self._web_refresh_status()
+        return None
+
+    def web_stop(self):
+        self.web.stop()
+        self.allow_remote_tx.set(False)
+        self._web_refresh_status()
+
+    def _web_autostart(self):
+        err = self.web_start()
+        if err:
+            self.web_status.config(text="Web: OFF (couldn't start)")
+            messagebox.showwarning("Web access", err)
+
+    def _web_disconnect_all(self):
+        self.web.disconnect_all()
+        self._web_refresh_status()
+
+    def _web_refresh_status(self):
+        on = self.web.running
+        self.web_status.config(text=f"Web: ON · {self.web.bind_ip}:{self.web.port} · "
+                                    f"{self.web.device_count()} device(s)"
+                               if on else "Web: OFF")
+        self.web_disc_btn.state(['!disabled'] if on else ['disabled'])
+        self.remote_tx_chk.state(['!disabled'] if on else ['disabled'])
+        if self.web_dialog is not None and self.web_dialog.winfo_exists() and self._web_tick % 75 == 0:
+            self.web_dialog.refresh()
+
+    def _web_update_snapshot(self):
+        """Gather what the phone page shows (runs on the app's own thread)."""
+        d = self.decoder
+        show = self.playing and self.tx_highlight
+        m = self.tx_active.current_mark() if show else None
+        snap = {
+            'listening': d.running, 'wpm': round(float(d.est_wpm), 1),
+            'pitch': int(round(d.pitch)), 'snr': round(float(d.snr_db), 1) if d.running else 0.0,
+            'key': bool(d.key) if d.running else False,
+            'tx': {'playing': self.playing, 'text': self.tx_text.get('1.0', 'end-1c') if show else '',
+                   'mark': [m[2], m[3]] if m else None, 'status': self.tx_stat.cget('text')},
+            'remote_tx': bool(self.allow_remote_tx.get()),
+            'char_wpm': self._get(self.tx_wpm, 20), 'eff_wpm': self._get(self.tx_eff, 20),
+            'fields': {k: self.field_vars[k].get() for k in WEB_CONTACT_FIELDS},
+            'phrases': [{'name': p['name'], 'empty': not p['text']} for p in self.phrases],
+            'send_now': bool(self.send_now.get()),
+        }
+        with self.web_lock:
+            self.web_snapshot = snap
+
+    def web_state(self, since):
+        """State for a phone (called from a web thread): the snapshot plus new decoded text."""
+        with self.web_lock:
+            state = dict(self.web_snapshot)
+            buf, total = self.web_rx_buf, self.web_rx_total
+        new = total - since
+        if since < 0 or new < 0 or new > len(buf):
+            state['rx'], state['reset'] = buf[-4000:], True
+        else:
+            state['rx'], state['reset'] = (buf[-new:] if new else ''), False
+        state['seq'] = total
+        return state
+
+    def _web_handle(self, cmd, kw):
+        """Carry out a request from a phone (runs on the app's own thread)."""
+        if cmd == 'notice':
+            self.web_status.config(text=kw['text'])
+            return None
+        if cmd == 'stop':  # always allowed
+            self._stop_play()
+            return {'ok': True}
+        if cmd == 'phrase':
+            i = kw['index']
+            if not 0 <= i < len(self.phrases) or not self.phrases[i]['text']:
+                return {'error': 'That phrase slot is empty.'}
+            text, missing, unknown = fill_phrase(self.phrases[i]['text'], self.field_values())
+            if unknown:
+                return {'error': f"This phrase uses {' '.join(unknown)}, which isn't a fill-in field."}
+            if missing:
+                return {'error': 'Fill in first: ' + ', '.join(FIELD_LABELS[k] for k in missing)}
+            return {'text': text}
+        if cmd == 'fields':
+            for k, v in kw['fields'].items():
+                self.field_vars[k].set(v.strip())
+            return {'ok': True}
+        if cmd == 'sendnow':  # the same setting as the station's checkbox
+            self.send_now.set(kw['on'])
+            self._schedule_save()
+            return {'ok': True}
+        if cmd == 'wpm':
+            char, eff = kw['char'], kw['eff']
+            if not (5 <= char <= 60 and 3 <= eff <= 60):
+                return {'error': 'Char WPM must be 5 to 60, and Effective WPM 3 to 60.'}
+            self.tx_wpm.set(round(char, 1))
+            self.tx_eff.set(round(eff, 1))
+            return {'ok': True}
+        if cmd == 'send':
+            if not self.allow_remote_tx.get():
+                return {'error': 'Remote transmit is off at the station.'}
+            if self.playing:
+                return {'error': 'Already sending. Wait, or press Stop.'}
+            text = kw['text'].strip()
+            if not text:
+                return {'error': 'Nothing to send.'}
+            # show it in the station's transmit box, then send it from there
+            self.tx_text.delete('1.0', 'end')
+            self.tx_text.insert('1.0', text)
+            self._web_origin, self._web_error = kw['ip'], None
+            try:
+                self._play()
+            finally:
+                self._web_origin = None
+            if not self.playing:
+                return {'error': self._web_error or self.tx_stat.cget('text')}
+            self.tx_stat.config(text=f"From web ({kw['ip']}): {self.tx_stat.cget('text')}")
+            return {'ok': True}
+        return {'error': 'Unknown request.'}
+
     # ---- periodic update ----------------------------------------------
     def _poll(self):
         # decoded characters
@@ -1695,8 +2781,12 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         if chunks:
-            self.rx_text.insert('end', ''.join(chunks))
+            text = ''.join(chunks)
+            self.rx_text.insert('end', text)
             self.rx_text.see('end')
+            with self.web_lock:  # decoded text for the phone page
+                self.web_rx_buf = (self.web_rx_buf + text)[-20000:]
+                self.web_rx_total += len(text)
 
         # meter + status
         d = self.decoder
@@ -1723,9 +2813,28 @@ class App(tk.Tk):
                 if m:
                     self.tx_text.tag_add('cur', f'1.0+{m[2]}c', f'1.0+{m[3]}c')
 
+        # web access: carry out requests from phones, and update what they see
+        while True:
+            try:
+                cmd, kw, reply = self.web_cmds.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                result = self._web_handle(cmd, kw)
+            except Exception as e:
+                result = {'error': str(e)}
+            if reply is not None:
+                reply.put(result)
+        if self.web.running:
+            self._web_update_snapshot()
+        self._web_tick += 1
+        if self._web_tick % 25 == 0:  # about once a second
+            self._web_refresh_status()
+
         self.after(40, self._poll)
 
     def _on_close(self):
+        self.web.stop()
         if self._save_job is not None:
             self.after_cancel(self._save_job)
         self._save_settings()
