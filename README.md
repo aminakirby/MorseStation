@@ -1,6 +1,6 @@
 # Morse Station
 
-A Windows app for Morse code (CW): decode Morse from any audio input, and send typed
+A Morse code (CW) app for Windows and Linux, including Raspberry Pi 4/5: decode Morse from any audio input, and send typed
 text either as an audio tone or by keying your radio directly in CW mode over a USB
 serial line.
 
@@ -16,10 +16,10 @@ serial line.
 - **Prosigns**: type `<AR>`, `<SK>`, `<BT>`, `<KN>` and so on to send them run together.
 - **10 phrase buttons** (CQ, report, rig, weather, 73 …), all editable, with fill-in
   fields such as `{MYCALL}`, `{CALL}`, `{RST}`, `{NAME}`, `{QTH}`, `{RIG}` and `{WX}`.
-- **Light, dark or match-Windows theme.**
+- **Light, dark or match-system theme.**
 - **Remembers your settings** (devices, port, speeds, phrases) between sessions.
 
-## Download
+## Download (Windows)
 
 Get `MorseStation.exe` from the [Releases](../../releases) page and run it. There's
 nothing to install.
@@ -34,6 +34,38 @@ source instead (see below).
 - Windows 10 or 11 (64-bit)
 - To key a radio: your radio's USB driver. For Yaesu radios that's the CP210x
   virtual COM port driver from Yaesu's website.
+
+## Linux and Raspberry Pi
+
+Tested target: **Raspberry Pi 4 or 5 with 64-bit Raspberry Pi OS** (Bookworm or newer).
+Other Debian/Ubuntu-based Linux systems work the same way.
+
+1. Install the system packages:
+   ```
+   sudo apt install git python3-tk python3-venv libportaudio2 binutils
+   ```
+2. Get the code and build it:
+   ```
+   git clone https://github.com/aminakirby/MorseStation.git
+   cd MorseStation
+   bash build.sh
+   ```
+   This creates `dist/MorseStation`, a single program you can run directly. At the
+   end, the script offers to add Morse Station to your desktop menu. The first build
+   takes a few minutes on a Pi.
+3. To key a radio, give your user access to serial ports, then log out and back in:
+   ```
+   sudo usermod -aG dialout $USER
+   ```
+
+Linux notes:
+- **Radio ports** appear as `/dev/ttyUSB0`, `/dev/ttyUSB1` and so on. For Yaesu radios
+  with two ports (such as the FT-991A), the app labels the keying port
+  "Standard Com Port" and picks it automatically, as on Windows.
+- **Audio devices**: the radio shows up as something like `USB Audio CODEC: - (hw:2,0)`.
+  If a device won't open, choose `pulse`, `pipewire` or `default` instead; those
+  route to the same hardware and accept any format.
+- **No drivers needed**: Linux already includes the CP210x USB serial driver.
 
 ## ⚠ Safety: keying mode transmits
 
@@ -96,10 +128,15 @@ If a phrase uses a field you left blank, the app tells you instead of sending it
 
 ## Settings
 
-Settings are saved automatically to `%APPDATA%\MorseStation\settings.json`.
+Settings are saved automatically:
+- Windows: `%APPDATA%\MorseStation\settings.json`
+- Linux: `~/.config/MorseStation/settings.json`
+
 Delete that file to start over with the defaults.
 
-## Build from source
+## Build from source (Windows)
+
+Linux builds are covered in [Linux and Raspberry Pi](#linux-and-raspberry-pi) above.
 
 Requires Python 3 for Windows (with "Add python.exe to PATH" ticked).
 

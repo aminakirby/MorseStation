@@ -1,0 +1,5 @@
+# Keep line endings right for each platform, whichever system the repo is cloned on
+*.sh   text eol=lf
+*.bat  text eol=crlf
+*.py   text
+*.md   text

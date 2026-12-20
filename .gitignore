@@ -1,6 +1,8 @@
-# Build output (recreated by build.bat)
+# Build output (recreated by build.bat / build.sh)
 build/
 build-env/
+build-linux/
+build-env-linux/
 dist/
 __pycache__/
 *.pyc

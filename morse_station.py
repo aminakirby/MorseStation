@@ -4,7 +4,10 @@ Morse Station - decode Morse code from an audio input and send typed text
 as Morse, either as an audio tone or by keying a radio in CW mode through
 the DTR or RTS line of a serial port (e.g. the FT-991A "Standard COM Port").
 
+Runs on Windows and Linux (including Raspberry Pi 4/5).
+
 Requirements:  pip install numpy sounddevice pyserial
+               (Linux also needs: sudo apt install python3-tk libportaudio2)
 Run:           python morse_station.py
 """
 
@@ -34,6 +37,16 @@ try:
     import serial.tools.list_ports
 except ImportError:  # keying is unavailable, audio still works
     serial = None
+
+IS_WINDOWS = sys.platform == 'win32'
+MONO_FONT = 'Consolas' if IS_WINDOWS else 'DejaVu Sans Mono'
+SAMPLE_RATES = (48000, 44100)  # tried if a device refuses its default rate
+
+
+def _rates(info):
+    """Sample rates to try for a device: its default first, then common ones."""
+    rates = [int(info['default_samplerate'])]
+    return rates + [r for r in SAMPLE_RATES if r not in rates]
 
 
 # --------------------------------------------------------------------------
@@ -187,11 +200,25 @@ class Decoder:
     def start(self, device):
         self.stop()
         info = sd.query_devices(device, 'input')
-        self.fs = int(info['default_samplerate'])
         self.audio_q = queue.Queue()
+        # Some devices (e.g. Linux ALSA "hw:" devices) only open in stereo or at
+        # certain rates: try mono at the default rate first, then the others.
+        chans = [1] + ([int(info['max_input_channels'])] if info['max_input_channels'] > 1 else [])
+        last_err = None
+        for fs in _rates(info):
+            for ch in chans:
+                try:
+                    self.stream = sd.InputStream(device=device, channels=ch, samplerate=fs,
+                                                 dtype='float32', callback=self._audio_cb)
+                    break
+                except sd.PortAudioError as e:
+                    last_err = e
+            if self.stream is not None:
+                break
+        if self.stream is None:
+            raise last_err
+        self.fs = fs
         self._init_state()
-        self.stream = sd.InputStream(device=device, channels=1, samplerate=self.fs,
-                                     dtype='float32', callback=self._audio_cb)
         self.running = True
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -453,8 +480,21 @@ def list_serial_ports():
     """[(device, label)] for the serial ports on this computer."""
     if serial is None:
         return []
-    ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.device)
-    return [(p.device, f"{p.device}: {p.description}") for p in ports]
+    out = []
+    for p in sorted(serial.tools.list_ports.comports(), key=lambda p: p.device):
+        desc = p.description or ''
+        # Yaesu radios (FT-991A and others) use a CP2105 chip with two ports. Windows
+        # names them "Enhanced" and "Standard"; on Linux the name can be missing, so
+        # tell them apart by USB interface: 0 = Enhanced (CAT), 1 = Standard (keying).
+        if (p.vid, p.pid) == (0x10C4, 0xEA70) and not any(
+                w in desc.lower() for w in ('standard', 'enhanced')):
+            loc = p.location or ''
+            if loc.endswith('.1'):
+                desc += ' - Standard Com Port'
+            elif loc.endswith('.0'):
+                desc += ' - Enhanced Com Port'
+        out.append((p.device, f"{p.device}: {desc}"))
+    return out
 
 
 class Keyer:
@@ -669,8 +709,12 @@ def fill_phrase(text, values):
 
 
 def settings_path():
-    """All settings live in %APPDATA%\\MorseStation\\settings.json."""
-    base = os.environ.get('APPDATA') or os.path.expanduser('~')
+    """Windows: %APPDATA%\\MorseStation\\settings.json
+    Linux:   ~/.config/MorseStation/settings.json"""
+    if IS_WINDOWS:
+        base = os.environ.get('APPDATA') or os.path.expanduser('~')
+    else:
+        base = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
     return os.path.join(base, 'MorseStation', 'settings.json')
 
 
@@ -713,7 +757,7 @@ class PhraseEditor(tk.Toplevel):
         self.name_var = tk.StringVar()
         ttk.Entry(right, textvariable=self.name_var).pack(fill='x')
         ttk.Label(right, text="Text to send").pack(anchor='w', pady=(8, 0))
-        self.txt = tk.Text(right, height=6, wrap='word', font=('Consolas', 12))
+        self.txt = tk.Text(right, height=6, wrap='word', font=(MONO_FONT, 12))
         self.txt.pack(fill='both', expand=True)
         self.txt.bind('<<Modified>>', self._text_modified)
         self.name_var.trace_add('write', lambda *a: self._update_preview())
@@ -815,8 +859,10 @@ class PhraseEditor(tk.Toplevel):
 # Light / dark theme
 # --------------------------------------------------------------------------
 
-THEME_LIGHT, THEME_DARK, THEME_SYSTEM = "Light", "Dark", "Match Windows"
+THEME_LIGHT, THEME_DARK = "Light", "Dark"
+THEME_SYSTEM = "Match Windows" if IS_WINDOWS else "Match system"
 THEMES = [THEME_LIGHT, THEME_DARK, THEME_SYSTEM]
+SYSTEM_THEME_NAMES = ("Match Windows", "Match system")  # either may be in saved settings
 
 DARK = {
     'bg': '#202124', 'field': '#2b2c30', 'button': '#34363b', 'active': '#3f4248',
@@ -825,8 +871,10 @@ DARK = {
 }
 
 
-def windows_uses_dark():
-    """True if Windows' app color setting is Dark."""
+def system_uses_dark():
+    """True if the desktop is set to a dark theme (Windows, or Linux GNOME/GTK)."""
+    if not IS_WINDOWS:
+        return _linux_uses_dark()
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -834,6 +882,37 @@ def windows_uses_dark():
             return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
     except Exception:
         return False
+
+
+def _linux_uses_dark():
+    import subprocess
+
+    def gsetting(key):
+        try:
+            r = subprocess.run(['gsettings', 'get', 'org.gnome.desktop.interface', key],
+                               capture_output=True, text=True, timeout=1)
+            return r.stdout.strip().strip("'").lower()
+        except Exception:
+            return ''
+
+    if gsetting('color-scheme') == 'prefer-dark':
+        return True
+    names = [gsetting('gtk-theme')]
+    try:  # GTK settings file (used by Raspberry Pi OS and others)
+        ini = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
+                           'gtk-3.0', 'settings.ini')
+        with open(ini, encoding='utf-8') as f:
+            for line in f:
+                k, _, v = line.partition('=')
+                k, v = k.strip(), v.strip().lower()
+                if k == 'gtk-application-prefer-dark-theme' and v in ('1', 'true'):
+                    return True
+                if k == 'gtk-theme-name':
+                    names.append(v)
+    except OSError:
+        pass
+    # e.g. "Adwaita-dark", or "PiXnoir" (Raspberry Pi OS dark theme)
+    return any('dark' in n or 'noir' in n for n in names)
 
 
 def set_dark_title_bar(window, dark):
@@ -864,8 +943,10 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Morse Station")
-        self.geometry("860x880")
-        self.minsize(760, 720)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(860, sw), min(880, sh - 60)  # leave room for a taskbar
+        self.geometry(f"{w}x{h}")
+        self.minsize(min(760, w), min(720, h))
 
         self.rx_q = queue.Queue()
         self.decoder = Decoder(self.rx_q)
@@ -978,7 +1059,7 @@ class App(tk.Tk):
         ttk.Button(status, text="Clear", command=lambda: self.rx_text.delete('1.0', 'end')).pack(
             side='right', padx=8)
 
-        self.rx_text = ScrolledText(rx, height=10, wrap='word', font=('Consolas', 13))
+        self.rx_text = ScrolledText(rx, height=10, wrap='word', font=(MONO_FONT, 13))
         self.rx_text.pack(fill='both', expand=True, padx=6, pady=(0, 6))
 
         # Transmit
@@ -1026,7 +1107,7 @@ class App(tk.Tk):
 
         self._build_phrases(tx)
 
-        self.tx_text = tk.Text(tx, height=4, wrap='word', font=('Consolas', 13))
+        self.tx_text = tk.Text(tx, height=4, wrap='word', font=(MONO_FONT, 13))
         self.tx_text.pack(fill='both', expand=True, padx=6, pady=4)
         self.tx_text.tag_configure('cur', background='#ffd54f', foreground='#000000')
         self.tx_text.bind('<Control-Return>', lambda e: (self._play(), 'break')[1])
@@ -1175,8 +1256,11 @@ class App(tk.Tk):
                     var.set(values[key])
                 except (tk.TclError, ValueError):
                     pass
-        if self.saved.get('theme') in THEMES:
-            self.theme_combo.set(self.saved['theme'])
+        theme = self.saved.get('theme')
+        if theme in SYSTEM_THEME_NAMES:
+            self.theme_combo.set(THEME_SYSTEM)
+        elif theme in THEMES:
+            self.theme_combo.set(theme)
         key = self.saved.get('keying', {})
         if key.get('method') in (self.METHOD_AUDIO, self.METHOD_KEY):
             self.tx_method.set(key['method'])
@@ -1236,6 +1320,8 @@ class App(tk.Tk):
     def _init_theme(self):
         """Remember how light mode looks today, so switching back restores it exactly."""
         self.style = ttk.Style(self)
+        if not IS_WINDOWS and 'clam' in self.style.theme_names():
+            self.style.theme_use('clam')  # Linux's built-in "default" look is dated
         self._light_ttk = self.style.theme_use()
         probe = {'Text': tk.Text(self), 'Listbox': tk.Listbox(self),
                  'Canvas': tk.Canvas(self), 'Frame': tk.Frame(self)}
@@ -1252,7 +1338,7 @@ class App(tk.Tk):
     def _want_dark(self):
         choice = self.theme_combo.get()
         if choice == THEME_SYSTEM:
-            return windows_uses_dark()
+            return system_uses_dark()
         return choice == THEME_DARK
 
     def _theme_poll(self):
@@ -1521,16 +1607,23 @@ class App(tk.Tk):
             messagebox.showwarning("No output", "Select an output device first.")
             return False
         try:
-            fs = int(sd.query_devices(dev, 'output')['default_samplerate'])
-            audio, marks = build_audio(
-                text, fs, wpm, eff,
-                float(self._get(self.tx_pitch, 700)),
-                float(self._get(self.tx_vol, 50)) / 100.0,
-                float(self._get(self.tx_rise, 5)))
-            if not marks:
-                self.tx_stat.config(text="Nothing sendable in that text.")
-                return False
-            self.player.play(audio, fs, dev, marks)
+            last_err = None
+            for fs in _rates(sd.query_devices(dev, 'output')):
+                audio, marks = build_audio(
+                    text, fs, wpm, eff,
+                    float(self._get(self.tx_pitch, 700)),
+                    float(self._get(self.tx_vol, 50)) / 100.0,
+                    float(self._get(self.tx_rise, 5)))
+                if not marks:
+                    self.tx_stat.config(text="Nothing sendable in that text.")
+                    return False
+                try:
+                    self.player.play(audio, fs, dev, marks)
+                    break
+                except sd.PortAudioError as e:  # device refused this rate: try the next
+                    last_err = e
+            else:
+                raise last_err
         except Exception as e:
             messagebox.showerror("Could not play", str(e))
             return False
@@ -1557,7 +1650,12 @@ class App(tk.Tk):
             total = self.keyer.send(segs)
         except Exception as e:
             self.keyer.close()
-            messagebox.showerror("Could not open port", f"{port}: {e}")
+            msg = f"{port}: {e}"
+            if not IS_WINDOWS and ('Permission denied' in str(e) or 'Errno 13' in str(e)):
+                msg += ("\n\nOn Linux your user needs to be in the \"dialout\" group:\n"
+                        "    sudo usermod -aG dialout $USER\n"
+                        "then log out and back in (or reboot).")
+            messagebox.showerror("Could not open port", msg)
             return False
         self.tx_active = self.keyer
         note = "  (above ~30 WPM timing may be uneven)" if wpm > 30 else ""
