@@ -1621,8 +1621,8 @@ function render(s) {
     if (v === undefined || document.activeElement === el) continue;
     if (el.type === 'checkbox') el.checked = !!v; else setIfIdle(el, v);
   }
-  // pitch and rise only matter for the audio tone, like at the station
-  for (const el of document.querySelectorAll('input.audio')) el.disabled = s.keying;
+  // pitch and rise only matter for the audio tone: hide them when the station keys the radio
+  for (const el of document.querySelectorAll('input.audio')) el.closest('label').classList.toggle('hidden', s.keying);
   // transmit
   $('txWarn').classList.toggle('hidden', s.remote_tx);
   $('send').disabled = !s.remote_tx || s.tx.playing;
