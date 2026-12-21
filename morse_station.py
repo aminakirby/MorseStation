@@ -948,7 +948,14 @@ WEB_SESSION_SECONDS = 12 * 3600      # a login lasts 12 hours
 WEB_MAX_FAILS = 5                    # wrong passwords before logins pause
 WEB_LOCK_SECONDS = 5 * 60            # how long logins pause
 WEB_MAX_BODY = 16 * 1024             # largest request body accepted
-WEB_CONTACT_FIELDS = ('CALL', 'NAME', 'RST')  # fields the phone can edit
+WEB_FIELDS = tuple(FIELD_KEYS)       # fill-in fields the phone can edit
+# station settings the phone can change: name -> (low, high); None = on/off.
+# The names match App._setting_vars(). Audio devices, "Send via" and volume stay at the station.
+WEB_SETTINGS = {
+    'rx_pitch': (200, 1500), 'rx_auto_pitch': None, 'rx_wpm': (5, 60), 'rx_auto_wpm': None,
+    'rx_bw': (30, 500), 'rx_squelch': (0, 40), 'rx_word_gap': (3, 10),
+    'tx_pitch': (200, 1500), 'tx_rise': (1, 20),
+}
 
 
 def hash_password(password, salt=None):
@@ -1362,8 +1369,23 @@ class _WebHandler(http.server.BaseHTTPRequestHandler):
                 return self._json(400, {'error': 'Bad request.'})
             return self._reply(self.ms.call('phrase', index=index))
         if path == '/api/fields':
-            fields = {k: str(body[k])[:40] for k in WEB_CONTACT_FIELDS if k in body}
+            fields = {k: str(body[k])[:40] for k in WEB_FIELDS if k in body}
             return self._reply(self.ms.call('fields', fields=fields))
+        if path == '/api/settings':
+            values = {}
+            for k, rng in WEB_SETTINGS.items():
+                if k not in body:
+                    continue
+                v = body[k]
+                if rng is None:
+                    if not isinstance(v, bool):
+                        return self._json(400, {'error': 'Bad request.'})
+                elif isinstance(v, bool) or not isinstance(v, (int, float)):
+                    return self._json(400, {'error': 'Settings must be numbers.'})
+                values[k] = v
+            return self._reply(self.ms.call('settings', values=values))
+        if path == '/api/listen':
+            return self._reply(self.ms.call('listen', on=bool(body.get('on')), ip=ip))
         if path == '/api/sendnow':
             return self._reply(self.ms.call('sendnow', on=bool(body.get('on'))))
         if path == '/api/wpm':
@@ -1407,6 +1429,20 @@ WEB_PAGE_HTML = r'''<!doctype html>
 
   <section class="card">
     <h2>Receive</h2>
+    <div class="row buttons"><button id="listen">Start listening</button></div>
+    <div class="grid3">
+      <div class="pair">
+        <label>Pitch (Hz) <input data-set="rx_pitch" type="number" min="200" max="1500" step="10" inputmode="numeric"></label>
+        <label class="check"><input type="checkbox" data-set="rx_auto_pitch"> Auto</label>
+      </div>
+      <div class="pair">
+        <label>WPM <input data-set="rx_wpm" type="number" min="5" max="60" step="1" inputmode="numeric"></label>
+        <label class="check"><input type="checkbox" data-set="rx_auto_wpm"> Auto</label>
+      </div>
+      <label>Bandwidth (Hz) <input data-set="rx_bw" type="number" min="30" max="500" step="10" inputmode="numeric"></label>
+      <label>Squelch (dB) <input data-set="rx_squelch" type="number" min="0" max="40" step="1" inputmode="numeric"></label>
+      <label>Word gap (units) <input data-set="rx_word_gap" type="number" min="3" max="10" step="0.5" inputmode="decimal"></label>
+    </div>
     <div class="meter"><div id="bar"></div></div>
     <p id="rxStat" class="muted"></p>
     <pre id="rx"></pre>
@@ -1416,15 +1452,14 @@ WEB_PAGE_HTML = r'''<!doctype html>
   <section class="card">
     <h2>Transmit</h2>
     <p id="txWarn" class="warn hidden">Remote transmit is off at the station.</p>
-    <div class="row">
+    <div class="grid">
       <label>Char WPM <input id="cwpm" type="number" min="5" max="60" step="1" inputmode="numeric"></label>
       <label>Effective WPM <input id="ewpm" type="number" min="3" max="60" step="1" inputmode="numeric"></label>
+      <label>Pitch (Hz) <input data-set="tx_pitch" class="audio" type="number" min="200" max="1500" step="10" inputmode="numeric"></label>
+      <label>Rise (ms) <input data-set="tx_rise" class="audio" type="number" min="1" max="20" step="1" inputmode="numeric"></label>
     </div>
-    <div class="row">
-      <label>Their call <input id="fCALL" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
-      <label>Their name <input id="fNAME" autocomplete="off" spellcheck="false"></label>
-      <label class="short">RST <input id="fRST" inputmode="numeric" autocomplete="off"></label>
-    </div>
+    <h3>Common phrases</h3>
+    <div id="fields" class="grid"></div>
     <div id="phrases" class="phrases"></div>
     <label class="check"><input type="checkbox" id="sendNow"> Send immediately on tap (otherwise just put it in the text below)</label>
     <textarea id="tx" rows="3" autocapitalize="characters" autocomplete="off" spellcheck="false"
@@ -1433,6 +1468,7 @@ WEB_PAGE_HTML = r'''<!doctype html>
     <div class="row buttons">
       <button id="send" class="primary">Send</button>
       <button id="stop" class="danger">&#9632; Stop</button>
+      <button id="txClear">Clear</button>
     </div>
     <p id="txStat" class="muted"></p>
   </section>
@@ -1454,6 +1490,7 @@ body { margin:0; padding:12px; background:var(--bg); color:var(--fg);
        font:16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 h1 { font-size:1.3rem; margin:0; }
 h2 { font-size:1.05rem; margin:0 0 8px; }
+h3 { font-size:.95rem; margin:10px 0 6px; }
 header { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
 header h1 { flex:1; }
 .card { background:var(--card); border:1px solid var(--border); border-radius:10px;
@@ -1474,10 +1511,21 @@ button.small { padding:5px 10px; font-size:.85rem; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
 button.danger { background:var(--danger); border-color:var(--danger); color:#fff; font-weight:600; }
 #loginForm { display:flex; flex-direction:column; gap:10px; margin-top:12px; }
+#loginForm button { margin-top:20px; }
 .row { display:flex; gap:8px; margin-bottom:8px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(130px, 1fr)); gap:8px; margin-bottom:8px; align-items:end; }
+.grid label.check { margin:0; padding-bottom:10px; }
+/* receive settings: 3 per row, like the app (Pitch+Auto, WPM+Auto, Bandwidth / Squelch, Word gap) */
+.grid3 { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; margin-bottom:8px; align-items:end; }
+.pair { display:flex; gap:4px; align-items:end; min-width:0; }
+.pair label.check { flex:0 0 auto; margin:0; padding-bottom:10px; font-size:.85rem; }
+#fields { grid-template-columns:repeat(5, minmax(0, 1fr)); gap:6px; }  /* 2 rows of 5, like the app */
+#fields input { padding:8px 6px; }
+#listen.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+#txClear { flex:0 0 auto; }
 .buttons button { flex:1; padding:14px; font-size:1.05rem; }
-.phrases { display:grid; grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:6px; margin:4px 0 10px; }
-.phrases button { padding:9px 6px; font-size:.9rem; }
+.phrases { display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:6px; margin:4px 0 10px; }
+.phrases button { padding:9px 4px; font-size:.9rem; min-width:0; overflow-wrap:anywhere; }
 pre#rx { background:var(--field); border:1px solid var(--border); border-radius:6px; padding:8px;
          height:30vh; min-height:120px; overflow-y:auto; white-space:pre-wrap; word-break:break-word; margin:6px 0; }
 .meter { height:10px; background:#333; border-radius:5px; overflow:hidden; }
@@ -1486,7 +1534,11 @@ pre#rx { background:var(--field); border:1px solid var(--border); border-radius:
 .muted { color:var(--muted); font-size:.85rem; margin:6px 0; }
 .warn { background:#fff3cd; color:#664d03; border-radius:6px; padding:8px; margin:0 0 8px; }
 .msg { color:var(--danger); min-height:1.2em; margin:0; }
-.sending { font-family: ui-monospace, Consolas, "DejaVu Sans Mono", monospace; margin:6px 0; word-break:break-word; }
+#tx, .sending { display:block; margin:0 0 12px; }
+/* while sending, this box stands in for the text box, looking the same, with the current letter marked */
+.sending { font:inherit; font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+           background:var(--field); border:1px solid var(--border); border-radius:6px; padding:8px;
+           white-space:pre-wrap; word-break:break-word; opacity:.85; }
 .sending mark { background:var(--hl); color:#000; }
 .dot { width:12px; height:12px; border-radius:50%; background:#888; }
 .dot.ok { background:#3c3; } .dot.bad { background:#d33; }
@@ -1495,7 +1547,7 @@ pre#rx { background:var(--field); border:1px solid var(--border); border-radius:
 WEB_PAGE_JS = r'''
 'use strict';
 const $ = id => document.getElementById(id);
-let csrf = '', since = -1, timer = null, phraseKey = '', live = false;
+let csrf = '', since = -1, timer = null, phraseKey = '', fieldKey = '', live = false;
 
 async function api(path, body) {
   const opt = body === undefined ? { credentials: 'same-origin' } : {
@@ -1561,17 +1613,30 @@ function render(s) {
   $('bar').className = s.key ? 'key' : '';
   $('rxStat').textContent = s.listening
     ? `${s.wpm.toFixed(1)} WPM @ ${s.pitch} Hz   SNR ${s.snr.toFixed(1)} dB`
-    : 'Not listening (start listening at the station).';
+    : 'Not listening.';
+  $('listen').textContent = s.listening ? 'Stop listening' : 'Start listening';
+  $('listen').classList.toggle('on', s.listening);
+  for (const el of document.querySelectorAll('[data-set]')) {
+    const v = s.settings[el.dataset.set];
+    if (v === undefined || document.activeElement === el) continue;
+    if (el.type === 'checkbox') el.checked = !!v; else setIfIdle(el, v);
+  }
+  // pitch and rise only matter for the audio tone, like at the station
+  for (const el of document.querySelectorAll('input.audio')) el.disabled = s.keying;
   // transmit
   $('txWarn').classList.toggle('hidden', s.remote_tx);
   $('send').disabled = !s.remote_tx || s.tx.playing;
   setIfIdle($('cwpm'), s.char_wpm); setIfIdle($('ewpm'), s.eff_wpm);
   if (document.activeElement !== $('sendNow')) $('sendNow').checked = !!s.send_now;
-  for (const k of ['CALL', 'NAME', 'RST']) setIfIdle($('f' + k), s.fields[k] || '');
+  const fk = JSON.stringify(s.field_list);
+  if (fk !== fieldKey) { fieldKey = fk; buildFields(s.field_list); }
+  for (const [k] of s.field_list) setIfIdle($('f' + k), s.fields[k] || '');
   const key = JSON.stringify(s.phrases);
   if (key !== phraseKey) { phraseKey = key; buildPhrases(s.phrases); }
-  const sending = $('sending');
+  const sending = $('sending'), tx = $('tx');
   if (s.tx.playing && s.tx.text) {
+    if (sending.classList.contains('hidden'))  // take the text box's place at its size
+      sending.style.minHeight = tx.offsetHeight + 'px';
     sending.replaceChildren();
     const t = s.tx.text, m = s.tx.mark;
     if (m) {
@@ -1579,9 +1644,21 @@ function render(s) {
       const mk = document.createElement('mark'); mk.textContent = t.slice(m[0], m[1]); sending.append(mk);
       sending.append(t.slice(m[1]));
     } else sending.append(t);
-    sending.classList.remove('hidden');
-  } else sending.classList.add('hidden');
+    sending.classList.remove('hidden'); tx.classList.add('hidden');
+  } else { sending.classList.add('hidden'); tx.classList.remove('hidden'); }
   $('txStat').textContent = s.tx.status || '';
+}
+
+function buildFields(list) {
+  const box = $('fields'); box.replaceChildren();
+  for (const [k, label] of list) {
+    const lab = document.createElement('label'), inp = document.createElement('input');
+    inp.id = 'f' + k; inp.autocomplete = 'off'; inp.spellcheck = false;
+    if (k !== 'NAME' && k !== 'MYNAME') inp.setAttribute('autocapitalize', 'characters');
+    if (k === 'RST') inp.inputMode = 'numeric';
+    inp.addEventListener('change', () => act('/api/fields', { [k]: inp.value }));
+    lab.append(label + ' ', inp); box.append(lab);
+  }
 }
 
 function buildPhrases(list) {
@@ -1618,8 +1695,14 @@ $('logout').addEventListener('click', async () => {
 for (const id of ['cwpm', 'ewpm'])
   $(id).addEventListener('change', () =>
     act('/api/wpm', { char: Number($('cwpm').value), eff: Number($('ewpm').value) }));
-for (const k of ['CALL', 'NAME', 'RST'])
-  $('f' + k).addEventListener('change', () => act('/api/fields', { [k]: $('f' + k).value }));
+for (const el of document.querySelectorAll('[data-set]'))
+  el.addEventListener('change', () => {
+    if (el.type !== 'checkbox' && (el.value === '' || isNaN(Number(el.value)))) return;
+    act('/api/settings', { [el.dataset.set]: el.type === 'checkbox' ? el.checked : Number(el.value) });
+  });
+$('listen').addEventListener('click', () =>
+  act('/api/listen', { on: !$('listen').classList.contains('on') }));
+$('txClear').addEventListener('click', () => { $('tx').value = ''; $('tx').focus(); });
 $('sendNow').addEventListener('change', () => act('/api/sendnow', { on: $('sendNow').checked }));
 
 poll();
@@ -2064,7 +2147,7 @@ class App(tk.Tk):
             flds.columnconfigure(2 * c + 1, weight=1)
 
         self.phrase_btns = ttk.Frame(box)
-        self.phrase_btns.pack(fill='x', padx=4, pady=(4, 2))
+        self.phrase_btns.pack(fill='x', padx=4, pady=(14, 2))  # gap after the fields
 
         bottom = ttk.Frame(box)
         bottom.pack(fill='x', pady=(0, 4))
@@ -2500,7 +2583,7 @@ class App(tk.Tk):
     def _start_rx(self):
         dev = self._device(self.in_combo, self.in_devs)
         if dev is None:
-            messagebox.showwarning("No input", "Select an input device first.")
+            self._alert(messagebox.showwarning, "No input", "Select an input device first.")
             return
         try:
             self._apply_rx()
@@ -2508,7 +2591,7 @@ class App(tk.Tk):
             self.rx_btn.config(text="Stop listening")
         except Exception as e:
             self.decoder.stop()
-            messagebox.showerror("Could not open input", str(e))
+            self._alert(messagebox.showerror, "Could not open input", str(e))
 
     def _restart_rx_if_running(self):
         if self.decoder.running:
@@ -2696,7 +2779,12 @@ class App(tk.Tk):
                    'mark': [m[2], m[3]] if m else None, 'status': self.tx_stat.cget('text')},
             'remote_tx': bool(self.allow_remote_tx.get()),
             'char_wpm': self._get(self.tx_wpm, 20), 'eff_wpm': self._get(self.tx_eff, 20),
-            'fields': {k: self.field_vars[k].get() for k in WEB_CONTACT_FIELDS},
+            'fields': {k: self.field_vars[k].get() for k in WEB_FIELDS},
+            'field_list': [[k, FIELD_LABELS[k]] for k in WEB_FIELDS],
+            'settings': {k: v for k, v in ((k, self._get(var, None)) for k, var
+                                           in self._setting_vars().items() if k in WEB_SETTINGS)
+                         if v is not None},
+            'keying': self._keying(),
             'phrases': [{'name': p['name'], 'empty': not p['text']} for p in self.phrases],
             'send_now': bool(self.send_now.get()),
         }
@@ -2737,6 +2825,29 @@ class App(tk.Tk):
         if cmd == 'fields':
             for k, v in kw['fields'].items():
                 self.field_vars[k].set(v.strip())
+            return {'ok': True}
+        if cmd == 'settings':
+            vars_ = self._setting_vars()
+            for k, v in kw['values'].items():
+                rng = WEB_SETTINGS[k]
+                if rng is not None and not rng[0] <= v <= rng[1]:
+                    return {'error': f'That value must be {rng[0]} to {rng[1]}.'}
+            for k, v in kw['values'].items():
+                vars_[k].set(v if WEB_SETTINGS[k] is None else round(float(v), 1))
+            return {'ok': True}
+        if cmd == 'listen':
+            if kw['on'] == self.decoder.running:
+                return {'ok': True}
+            if not kw['on']:
+                self._toggle_rx()
+                return {'ok': True}
+            self._web_origin, self._web_error = kw['ip'], None
+            try:
+                self._start_rx()
+            finally:
+                self._web_origin = None
+            if not self.decoder.running:
+                return {'error': self._web_error or 'Could not start listening.'}
             return {'ok': True}
         if cmd == 'sendnow':  # the same setting as the station's checkbox
             self.send_now.set(kw['on'])
