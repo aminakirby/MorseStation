@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Morse Station</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="login" class="card narrow hidden">
+  <h1>Morse Station</h1>
+  <form id="loginForm">
+    <label>Username <input id="lu" autocomplete="username" autocapitalize="none" required></label>
+    <label>Password <input id="lp" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="primary">Log in</button>
+    <p id="loginMsg" class="msg"></p>
+  </form>
+</div>
+
+<div id="main" class="hidden">
+  <header>
+    <h1>Morse Station</h1>
+    <span id="conn" class="dot" title="Connection"></span>
+    <button id="logout" class="small">Log out</button>
+  </header>
+
+  <section class="card">
+    <h2>Receive</h2>
+    <div class="row buttons"><button id="listen">Start listening</button></div>
+    <div class="grid3">
+      <div class="pair">
+        <label>Pitch (Hz) <input data-set="rx_pitch" type="number" min="200" max="1500" step="10" inputmode="numeric"></label>
+        <label class="check"><input type="checkbox" data-set="rx_auto_pitch"> Auto</label>
+      </div>
+      <div class="pair">
+        <label>WPM <input data-set="rx_wpm" type="number" min="5" max="60" step="1" inputmode="numeric"></label>
+        <label class="check"><input type="checkbox" data-set="rx_auto_wpm"> Auto</label>
+      </div>
+      <label>Bandwidth (Hz) <input data-set="rx_bw" type="number" min="30" max="500" step="10" inputmode="numeric"></label>
+      <label>Squelch (dB) <input data-set="rx_squelch" type="number" min="0" max="40" step="1" inputmode="numeric"></label>
+      <label>Word gap (units) <input data-set="rx_word_gap" type="number" min="3" max="10" step="0.5" inputmode="decimal"></label>
+    </div>
+    <div class="meter"><div id="bar"></div></div>
+    <p id="rxStat" class="muted"></p>
+    <pre id="rx"></pre>
+    <button id="rxClear" class="small">Clear</button>
+  </section>
+
+  <section class="card">
+    <h2>Transmit</h2>
+    <p id="txWarn" class="warn hidden">Remote transmit is off at the station.</p>
+    <div class="grid">
+      <label>Char WPM <input id="cwpm" type="number" min="5" max="60" step="1" inputmode="numeric"></label>
+      <label>Effective WPM <input id="ewpm" type="number" min="3" max="60" step="1" inputmode="numeric"></label>
+      <label>Pitch (Hz) <input data-set="tx_pitch" class="audio" type="number" min="200" max="1500" step="10" inputmode="numeric"></label>
+      <label>Rise (ms) <input data-set="tx_rise" class="audio" type="number" min="1" max="20" step="1" inputmode="numeric"></label>
+    </div>
+    <h3>Common phrases</h3>
+    <div id="fields" class="grid"></div>
+    <div id="phrases" class="phrases"></div>
+    <label class="check"><input type="checkbox" id="sendNow"> Send immediately on tap (otherwise just put it in the text below)</label>
+    <textarea id="tx" rows="3" autocapitalize="characters" autocomplete="off" spellcheck="false"
+              placeholder="Type text, or tap a phrase"></textarea>
+    <p id="sending" class="sending hidden"></p>
+    <div class="row buttons">
+      <button id="send" class="primary">Send</button>
+      <button id="stop" class="danger">&#9632; Stop</button>
+      <button id="txClear">Clear</button>
+    </div>
+    <p id="txStat" class="muted"></p>
+  </section>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

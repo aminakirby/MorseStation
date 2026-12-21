@@ -2,7 +2,7 @@
 rem ------------------------------------------------------------------
 rem  Builds Morse Station into a single portable MorseStation.exe
 rem    1. Creates a clean Python environment in build-env\
-rem    2. Bundles morse_station.py with PyInstaller into dist\MorseStation.exe
+rem    2. Bundles morse_station.py and the morsestation folder with PyInstaller into dist\MorseStation.exe
 rem  Needs: Python 3 for Windows
 rem ------------------------------------------------------------------
 setlocal
@@ -26,7 +26,8 @@ if errorlevel 1 goto fail
 
 echo.
 echo === [2/2] Bundling with PyInstaller ===
-"build-env\Scripts\python.exe" -m PyInstaller --noconfirm --clean --onefile --windowed --name MorseStation morse_station.py
+"build-env\Scripts\python.exe" -m PyInstaller --noconfirm --clean --onefile --windowed --name MorseStation ^
+    --add-data "morsestation\web\page;morsestation\web\page" morse_station.py
 if errorlevel 1 goto fail
 
 echo.

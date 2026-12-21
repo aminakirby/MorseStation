@@ -4,7 +4,7 @@
 #  64-bit Raspberry Pi OS) into a single program: dist/MorseStation
 #    1. Checks the system packages it needs
 #    2. Creates a clean Python environment in build-env-linux/
-#    3. Bundles morse_station.py with PyInstaller
+#    3. Bundles morse_station.py and the morsestation folder with PyInstaller
 #  Run it with:  bash build.sh
 # ------------------------------------------------------------------
 set -euo pipefail
@@ -36,7 +36,8 @@ build-env-linux/bin/python -m pip install --quiet -r requirements.txt pyinstalle
 echo
 echo "=== [2/2] Bundling with PyInstaller ==="
 build-env-linux/bin/python -m PyInstaller --noconfirm --clean --onefile --windowed \
-    --name MorseStation --workpath build-linux --specpath build-linux morse_station.py
+    --name MorseStation --workpath build-linux --specpath build-linux \
+    --add-data "$PWD/morsestation/web/page:morsestation/web/page" morse_station.py
 
 app="$PWD/dist/MorseStation"
 echo

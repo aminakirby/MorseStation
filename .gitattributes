@@ -3,3 +3,6 @@
 *.bat  text eol=crlf
 *.py   text
 *.md   text
+*.html text
+*.css  text
+*.js   text

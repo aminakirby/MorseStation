@@ -1,0 +1,64 @@
+
+:root { --bg:#f4f5f7; --card:#fff; --fg:#1d1f23; --muted:#5f6670; --border:#d5d8dd;
+        --field:#fff; --accent:#2b6cb0; --danger:#c53030; --hl:#ffd54f; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#17181b; --card:#202124; --fg:#e8e8e8; --muted:#9aa0a6; --border:#45484e;
+          --field:#2b2c30; --accent:#4a8fdb; --danger:#e05252; }
+}
+* { box-sizing: border-box; }
+body { margin:0; padding:12px; background:var(--bg); color:var(--fg);
+       font:16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+h1 { font-size:1.3rem; margin:0; }
+h2 { font-size:1.05rem; margin:0 0 8px; }
+h3 { font-size:.95rem; margin:10px 0 6px; }
+header { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+header h1 { flex:1; }
+.card { background:var(--card); border:1px solid var(--border); border-radius:10px;
+        padding:12px; margin:0 auto 12px; max-width:900px; }
+.narrow { max-width:360px; margin-top:15vh; }
+.hidden { display:none !important; }
+label { display:flex; flex-direction:column; font-size:.85rem; color:var(--muted); gap:3px; flex:1; min-width:0; }
+label.short { flex:0 0 70px; }
+label.check { flex-direction:row; align-items:center; gap:8px; font-size:.9rem; margin:0 0 10px; }
+label.check input { width:auto; transform:scale(1.3); margin:0 4px; }
+input, textarea { font:inherit; color:var(--fg); background:var(--field); border:1px solid var(--border);
+                  border-radius:6px; padding:8px; width:100%; }
+textarea, pre { font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace; }
+button { font:inherit; padding:10px 14px; border-radius:8px; border:1px solid var(--border);
+         background:var(--field); color:var(--fg); cursor:pointer; }
+button:disabled { opacity:.45; cursor:default; }
+button.small { padding:5px 10px; font-size:.85rem; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.danger { background:var(--danger); border-color:var(--danger); color:#fff; font-weight:600; }
+#loginForm { display:flex; flex-direction:column; gap:10px; margin-top:12px; }
+#loginForm button { margin-top:20px; }
+.row { display:flex; gap:8px; margin-bottom:8px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(130px, 1fr)); gap:8px; margin-bottom:8px; align-items:end; }
+.grid label.check { margin:0; padding-bottom:10px; }
+/* receive settings: 3 per row, like the app (Pitch+Auto, WPM+Auto, Bandwidth / Squelch, Word gap) */
+.grid3 { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; margin-bottom:8px; align-items:end; }
+.pair { display:flex; gap:4px; align-items:end; min-width:0; }
+.pair label.check { flex:0 0 auto; margin:0; padding-bottom:10px; font-size:.85rem; }
+#fields { grid-template-columns:repeat(5, minmax(0, 1fr)); gap:6px; }  /* 2 rows of 5, like the app */
+#fields input { padding:8px 6px; }
+#listen.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+#txClear { flex:0 0 auto; }
+.buttons button { flex:1; padding:14px; font-size:1.05rem; }
+.phrases { display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:6px; margin:4px 0 10px; }
+.phrases button { padding:9px 4px; font-size:.9rem; min-width:0; overflow-wrap:anywhere; }
+pre#rx { background:var(--field); border:1px solid var(--border); border-radius:6px; padding:8px;
+         height:30vh; min-height:120px; overflow-y:auto; white-space:pre-wrap; word-break:break-word; margin:6px 0; }
+.meter { height:10px; background:#333; border-radius:5px; overflow:hidden; }
+#bar { height:100%; width:0; background:#777; transition:width .15s; }
+#bar.key { background:#4c4; }
+.muted { color:var(--muted); font-size:.85rem; margin:6px 0; }
+.warn { background:#fff3cd; color:#664d03; border-radius:6px; padding:8px; margin:0 0 8px; }
+.msg { color:var(--danger); min-height:1.2em; margin:0; }
+#tx, .sending { display:block; margin:0 0 12px; }
+/* while sending, this box stands in for the text box, looking the same, with the current letter marked */
+.sending { font:inherit; font-family: ui-monospace, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+           background:var(--field); border:1px solid var(--border); border-radius:6px; padding:8px;
+           white-space:pre-wrap; word-break:break-word; opacity:.85; }
+.sending mark { background:var(--hl); color:#000; }
+.dot { width:12px; height:12px; border-radius:50%; background:#888; }
+.dot.ok { background:#3c3; } .dot.bad { background:#d33; }
